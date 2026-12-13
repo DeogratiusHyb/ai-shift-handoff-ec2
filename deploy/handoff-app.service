@@ -1,0 +1,15 @@
+[Unit]
+Description=AI Shift Handoff Assistant (FastAPI, public port 8000)
+After=network-online.target vllm.service
+Wants=vllm.service
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/handoff-app
+EnvironmentFile=/home/ubuntu/handoff-app/.env
+ExecStart=/home/ubuntu/venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

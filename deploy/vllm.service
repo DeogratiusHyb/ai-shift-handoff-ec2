@@ -1,0 +1,17 @@
+[Unit]
+Description=vLLM OpenAI-compatible server (private, 127.0.0.1:8001)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/handoff-app
+EnvironmentFile=/home/ubuntu/handoff-app/.env
+ExecStart=/home/ubuntu/handoff-app/deploy/start_vllm.sh
+Restart=on-failure
+RestartSec=15
+# First start downloads the model and warms up; CPU startup is slow.
+TimeoutStartSec=1200
+
+[Install]
+WantedBy=multi-user.target
