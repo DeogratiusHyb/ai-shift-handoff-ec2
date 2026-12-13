@@ -103,6 +103,7 @@ git clone https://github.com/DeogratiusHyb/ai-shift-handoff-ec2.git /home/ubuntu
 python3 -m venv /home/ubuntu/venv
 /home/ubuntu/venv/bin/pip install -r /home/ubuntu/handoff-app/requirements.txt
 /home/ubuntu/venv/bin/pip install vllm-cpu
+bash /home/ubuntu/handoff-app/deploy/install_triton_cpu.sh   # vLLM on x86 CPUs needs triton-cpu
 ```
 
 ### 3.3 Configure
@@ -191,6 +192,8 @@ _TODO: paste your line, e.g. vLLM trace: user=cashier1 model=Qwen/Qwen2.5-0.5B-I
 
 ## 6. Troubleshooting
 - **`vllm --version` → `PackageNotFoundError: No package metadata was found for vllm`.** The CPU wheel registers itself as `vllm-cpu`. Run `/home/ubuntu/venv/bin/python deploy/fix_vllm_metadata.py` (the service does this automatically on start).
+- **`RuntimeError: vLLM on x86 CPUs requires Triton (triton-cpu)`.** The regular (GPU) `triton` package got installed. Run `bash deploy/install_triton_cpu.sh`, which swaps in the matching `triton-cpu` wheel.
+- **`OSError: [Errno 98] Address already in use`.** Another program holds port 8001 or 8000 (on this host it was a leftover Ollama). Find it with `sudo ss -ltnp | grep -E "8000|8001"`, stop it, then restart the service.
 - **vLLM killed / out of memory.** Lower `VLLM_CPU_KVCACHE_SPACE` to `0.5` and `VLLM_MAX_MODEL_LEN` to `1024` in `.env`, confirm swap is on (`free -h`), and `sudo systemctl restart vllm`. If the CPU lacks bf16 support and vLLM errors on dtype, set `VLLM_DTYPE=float32`.
 - **"The model server is unavailable."** Check `systemctl status vllm` and that `VLLM_API_KEY` is the same for both services (they read the same `.env`).
 
