@@ -1,14 +1,204 @@
 # AI Shift Handoff Assistant
 
-A self-hosted web application that converts raw shift notes into structured handoff reports using local LLM inference on AWS EC2.
+CSC/DA/AI 410/510 Fall 2026 · Take-home final project · Deogratius (GitHub: `DeogratiusHyb`)
 
-## Architecture
-- **Frontend:** Vanilla HTML/CSS/JavaScript served directly by FastAPI
-- **Backend:** FastAPI (`app.py`) exposing `/api/handoff`
-- **Inference Engine:** Ollama (`qwen2.5:0.5b`) running locally on `127.0.0.1:11434`
+A cloud web app where a shift worker signs in, pastes rough end-of-shift notes, and gets a structured handoff report from an open-weight model (`Qwen/Qwen2.5-0.5B-Instruct`) served privately by **vLLM** on AWS EC2. Reports are saved per user in a database and can be reopened later.
 
-## Setup & Run
+---
+
+## 1. Proposal
+
+**User.** An overnight cashier at a gas station or convenience store who hands the store over to the morning shift.
+
+**What they are trying to do.** Tell the next person, quickly and completely, what got done, what went wrong, and what still needs doing (a broken pump, a short drawer, a delivery to check in).
+
+**What makes it difficult today.** At 6 AM, tired, the handoff is a few scribbled lines in a notebook or a rushed verbal summary. Important items get buried or forgotten ("pump 4 card reader is down, ticket number is…"), and nobody can look back at last Tuesday's handoff. Store staff also have no IT support or computer of their own to run an AI model on.
+
+**Example walkthrough.**
+1. The cashier signs in on the store's shared PC or their phone at `http://<APP_PUBLIC_IP>:8000`.
+2. They paste their notes:
+   > Closed register 2 at 5:50, drawer was $12 short, recounted twice. Restocked cigarettes and coffee cups. Pump 4 card reader keeps declining cards, called service line, ticket 88412, tech coming tomorrow. Ice machine leaking a little. Need to order more 20oz lids.
+3. The app sends the notes to the private model, which returns three sections: **1) Completed Tasks** (register 2 closed and recounted, restocking), **2) Issues / Alerts** (drawer $12 short, pump 4 card reader, ice machine leak), **3) Action Items for Next Shift** (meet the pump technician with ticket 88412, watch the ice machine, order 20 oz lids).
+4. The cashier checks the report against their notes, clicks **Save report**, and logs out. The morning manager (or the cashier on their next shift) signs in and reopens it from **My saved reports**.
+
+**Cloud resources this depends on, and why.**
+
+| Resource | Capability it provides | Without it |
+|---|---|---|
+| EC2 instance (compute + RAM) | Runs the vLLM inference server and the web app 24/7 | A store PC or phone can't run an LLM server; the model would have to run on each worker's device |
+| vLLM on EC2 (private, port 8001 on localhost) | An OpenAI-compatible model endpoint that only the app can call; the store's notes never go to a third-party AI service | Workers would paste store details into a public chatbot, with no access control |
+| EBS volume holding the SQLite database | Durable storage of users, sessions and reports that survives app and instance restarts | Reports would live on whichever device wrote them and be lost when a shared PC is wiped |
+| Public IP + security group | One address every shift can reach, with only port 8000 (and SSH) open | Each store would need to host and secure its own server |
+
+---
+
+## 2. Architecture
+
+Everything runs on **one EC2 instance** (`t3.small`, Ubuntu 24.04). Only the FastAPI app listens on a public interface.
+
+```mermaid
+flowchart LR
+    B["User's browser<br/>(anywhere on the internet)"] -- "HTTP :8000<br/>(only public endpoint)" --> A
+    subgraph EC2["AWS EC2 instance (t3.small, Ubuntu 24.04) — security group allows 22 and 8000 only"]
+        A["FastAPI app (uvicorn, 0.0.0.0:8000)<br/>• sign-in, sessions, roles<br/>• admin user management<br/>• save / retrieve reports"]
+        V["vLLM OpenAI-compatible server<br/>127.0.0.1:8001 (+ API key)<br/>Qwen/Qwen2.5-0.5B-Instruct on CPU"]
+        D[("SQLite database<br/>/home/ubuntu/handoff-app/handoff.db<br/>(EBS disk; not served over HTTP)")]
+        A -- "POST /v1/chat/completions" --> V
+        A -- "SQL (users, sessions, reports)" --> D
+    end
+```
+
+Request path for one report: browser → `POST /api/handoff` (session cookie checked against the `sessions` table) → app calls `http://127.0.0.1:8001/v1/chat/completions` with the vLLM API key → vLLM generates on CPU → app returns the report → browser `POST /api/reports` → row saved with the owner's `user_id`.
+
+**Endpoints a user can reach** (all on port 8000):
+
+| Endpoint | Who |
+|---|---|
+| `GET /` (web UI), `POST /api/login`, `GET /healthz` | anyone |
+| `GET /api/me`, `POST /api/logout`, `POST /api/handoff`, `GET/POST /api/reports`, `GET /api/reports/{id}` | signed-in users (reports: owner only) |
+| `GET/POST /api/admin/users`, `DELETE /api/admin/users/{id}` | admin role only (others get `403`) |
+
+**Not reachable from the internet:** vLLM (bound to `127.0.0.1`, port not in the security group, and requires an API key) and the database (a local file, no network port).
+
+**How access control works.**
+- Passwords are hashed with bcrypt. There is no self-registration: the first admin is created by a shell command; regular users only by the admin.
+- Signing in creates a random session token, sent as an `HttpOnly`, `SameSite=Strict` cookie. Only its SHA-256 hash is stored in the `sessions` table.
+- Every protected request looks the session up in the database. So **logout** (deletes the session row), **expiry**, and **account deletion** (deletes the user, their sessions and reports) take effect on the very next request.
+- Roles are enforced on the server (`require_admin`), not just by hiding buttons.
+- `GET /api/reports/{id}` returns `404` unless the report's `user_id` matches the signed-in user.
+
+**Files**
+
+| Path | Purpose |
+|---|---|
+| `app.py` | FastAPI app: auth, admin, model call, reports |
+| `db.py` | SQLite schema and password hashing |
+| `create_admin.py` | One-time admin setup command |
+| `config.py` | Settings from environment variables |
+| `static/index.html` | Web UI |
+| `deploy/start_vllm.sh`, `deploy/vllm.service` | Private vLLM server as a systemd service |
+| `deploy/fix_vllm_metadata.py` | Fixes the `vllm-cpu` package-name error (see Troubleshooting) |
+| `deploy/handoff-app.service` | The web app as a systemd service |
+| `.env.example` | Required settings, with placeholders for secrets |
+| `scripts/verify.sh` | Runs all deployment checks and prints PASS/FAIL |
+| `tests/test_app.py` | Automated tests of the workflow with vLLM stubbed out |
+
+---
+
+## 3. Deploy and run
+
+### 3.1 Launch the instance
+1. EC2 → Launch instance: **Ubuntu 24.04**, **t3.small** (free-tier eligible), 30 GB gp3 disk, a key pair.
+2. Security group inbound rules: **SSH 22** (preferably *My IP*), **Custom TCP 8000** from `0.0.0.0/0`. Do **not** open 8001.
+3. SSH in (or use EC2 Instance Connect in the browser). Add swap, since 2 GB RAM is tight for vLLM:
+   ```bash
+   sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+   echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+   ```
+
+### 3.2 Install the code and dependencies
 ```bash
-pip install -r requirements.txt
-ollama pull qwen2.5:0.5b
-uvicorn app:app --host 0.0.0.0 --port 8000
+sudo apt update && sudo apt install -y python3-venv git
+git clone https://github.com/DeogratiusHyb/ai-shift-handoff-ec2.git /home/ubuntu/handoff-app
+python3 -m venv /home/ubuntu/venv
+/home/ubuntu/venv/bin/pip install -r /home/ubuntu/handoff-app/requirements.txt
+/home/ubuntu/venv/bin/pip install vllm-cpu
+```
+
+### 3.3 Configure
+```bash
+cd /home/ubuntu/handoff-app
+cp .env.example .env
+sed -i "s|<YOUR_RANDOM_VLLM_API_KEY>|$(openssl rand -hex 24)|" .env   # fills in a random secret
+chmod 600 .env
+```
+Required settings (see `.env.example`): `VLLM_MODEL`, `VLLM_BASE_URL`, `VLLM_API_KEY=<YOUR_RANDOM_VLLM_API_KEY>`, `DB_PATH`, `VLLM_CPU_KVCACHE_SPACE`. The real `.env` stays on the server and is in `.gitignore`.
+
+### 3.4 Deploy the model (vLLM) and the app as services
+```bash
+sudo cp deploy/vllm.service deploy/handoff-app.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now vllm          # first start downloads the model (~1 GB) and can take several minutes
+journalctl -u vllm -f                     # wait for "Application startup complete", then Ctrl+C
+
+# Check the private endpoint from the instance itself:
+set -a; source .env; set +a
+curl -s http://127.0.0.1:8001/v1/models -H "Authorization: Bearer $VLLM_API_KEY"
+
+sudo systemctl enable --now handoff-app
+```
+
+### 3.5 Create the admin account (one time)
+```bash
+cd /home/ubuntu/handoff-app && set -a && source .env && set +a && /home/ubuntu/venv/bin/python create_admin.py
+```
+It prompts for the admin username and password and stores a bcrypt hash with role `admin`. Run it again and it reports that an admin already exists and exits.
+
+### 3.6 Use it
+Open `http://<APP_PUBLIC_IP>:8000`, sign in as the admin, create a regular user under **Manage users**, then sign in as that user in a different browser (or a private window).
+
+### 3.7 Run the deployment checks
+```bash
+cd /home/ubuntu/handoff-app && bash scripts/verify.sh | tee verify-results.txt
+```
+
+### 3.8 Shut down (avoid charges)
+- **Pause:** EC2 → Instances → select → **Instance state → Stop**. Stopped instances aren't billed for compute (the EBS disk still counts toward free-tier storage). The public IP changes when you start it again, unless you attach an Elastic IP.
+- **Remove everything:** **Instance state → Terminate**. Then check **EC2 → Volumes**, **Snapshots** and **Elastic IPs** and delete anything left over (an unattached Elastic IP is billed).
+- Optional: AWS Billing → Budgets → create a $5 budget alert.
+
+---
+
+## 4. Deployment checks and measurement
+
+> Fill in from `verify-results.txt` after running `scripts/verify.sh` on the live instance.
+
+| Check | Expected | Result |
+|---|---|---|
+| Admin signs in, creates regular user | 200 / 201 | _TODO_ |
+| Regular user signs in in a separate session | 200 | _TODO_ |
+| Regular user generates and saves a report | 200 / 201 | _TODO_ |
+| After logout, new input requires login | 401 | _TODO_ |
+| App restarted (`systemctl restart handoff-app`); user signs in and retrieves the saved report | 200 | _TODO_ |
+| Regular user tries to create an account | 403, and no account created | _TODO_ |
+| Admin deletes the regular user | 200 | _TODO_ |
+| Deleted user's existing session retrieves the report | 401 | _TODO_ |
+| Fresh login with deleted credentials | 401 | _TODO_ |
+| vLLM unreachable from the internet: `curl -m 5 http://<APP_PUBLIC_IP>:8001/v1/models` from a laptop | times out | _TODO_ |
+
+Browser proof of the denied account creation: while signed in as the regular user, open DevTools → Console and run
+```js
+fetch('/api/admin/users',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:'sneaky',password:'password123'})}).then(r=>r.status)
+```
+It returns `403`, and the admin's user list does not contain `sneaky`.
+
+**Request trace.** Each model call writes one log line in the app (`journalctl -u handoff-app | grep "vLLM trace"`), for example:
+```
+_TODO: paste your line, e.g. vLLM trace: user=cashier1 model=Qwen/Qwen2.5-0.5B-Instruct request_id=chatcmpl-... prompt_tokens=... completion_tokens=... elapsed_ms=..._
+```
+- **Model:** `Qwen/Qwen2.5-0.5B-Instruct` (reported by vLLM in the response).
+- **What was measured:** `elapsed_ms` is wall-clock time inside the FastAPI process from sending `POST /v1/chat/completions` to vLLM until the full (non-streamed) response arrived. It covers prompt processing plus generating every output token on 2 vCPUs. It excludes the browser↔app network time.
+- **Observation:** _TODO: e.g. "XX s for YY completion tokens ≈ Z tokens/s on a t3.small."_ The matching request also appears in `journalctl -u vllm`.
+
+**Design decision: what limits throughput at 20× load?** vLLM on CPU. In the trace above, the model call accounts for almost all of the request time (_TODO_ s), while the database work (a session lookup plus one insert) takes milliseconds. vLLM batches concurrent requests, but on 2 vCPUs with no GPU, generation is compute-bound, and `--max-num-seqs 4` with a 1 GB KV cache lets only 4 requests run at once. With 20 users submitting together, the rest queue, so the last one would wait several times the single-request time and could hit the app's 300 s timeout. The FastAPI app is async, so it would keep serving logins and saved reports meanwhile, and SQLite (WAL mode) handles that read-heavy traffic easily. The fix would be a GPU instance (e.g. g4dn) or a separate inference instance behind the app, rather than scaling the web tier.
+
+---
+
+## 5. Known limitations
+- Plain HTTP on port 8000: passwords cross the network unencrypted. Production would put the app behind HTTPS (e.g. a load balancer with an ACM certificate) and set `COOKIE_SECURE=1`.
+- One instance runs everything, so it is a single point of failure, and the small model sometimes misfiles an item or repeats a note. That's why the user reviews the report before saving.
+- CPU inference is slow (see measurement). 2 GB RAM forces swap use. An `m7i-flex.large` (8 GB, also free-plan eligible on new accounts) would be faster.
+
+## 6. Troubleshooting
+- **`vllm --version` → `PackageNotFoundError: No package metadata was found for vllm`.** The CPU wheel registers itself as `vllm-cpu`. Run `/home/ubuntu/venv/bin/python deploy/fix_vllm_metadata.py` (the service does this automatically on start).
+- **vLLM killed / out of memory.** Lower `VLLM_CPU_KVCACHE_SPACE` to `0.5` and `VLLM_MAX_MODEL_LEN` to `1024` in `.env`, confirm swap is on (`free -h`), and `sudo systemctl restart vllm`. If the CPU lacks bf16 support and vLLM errors on dtype, set `VLLM_DTYPE=float32`.
+- **"The model server is unavailable."** Check `systemctl status vllm` and that `VLLM_API_KEY` is the same for both services (they read the same `.env`).
+
+## 7. Tests
+```bash
+/home/ubuntu/venv/bin/python -m pytest -q
+```
+`tests/test_app.py` runs the whole verification sequence with vLLM stubbed out, including a simulated restart (a new app instance on the same database file).
+
+## 8. AI use disclosure
+AI tools were used to build this project. Google Gemini helped with the first prototype and the initial EC2/vLLM setup. Anthropic's Claude wrote most of the authentication, session, admin, database and report code, the deployment scripts and services, the test suite and verification script, and drafted this README. I chose the problem, ran the deployment on AWS, tested it, and reviewed the code.
