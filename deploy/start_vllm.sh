@@ -17,4 +17,5 @@ exec "$VENV/bin/vllm" serve "$VLLM_MODEL" \
   --api-key "$VLLM_API_KEY" \
   --dtype "${VLLM_DTYPE:-bfloat16}" \
   --max-model-len "${VLLM_MAX_MODEL_LEN:-2048}" \
-  --max-num-seqs "${VLLM_MAX_NUM_SEQS:-4}"
+  --max-num-seqs "${VLLM_MAX_NUM_SEQS:-4}" \
+  ${VLLM_EXTRA_ARGS:-}
