@@ -1,99 +1,287 @@
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+"""AI Shift Handoff Assistant - FastAPI application.
+
+Public:  GET /  (web UI), POST /api/login
+Signed in: /api/me, /api/logout, /api/handoff, /api/reports...
+Admin only: /api/admin/users...
+
+The vLLM server and the SQLite database are reachable only from this process
+(vLLM listens on 127.0.0.1; the database is a local file).
+"""
+import hashlib
+import logging
+import re
+import secrets
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
 import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 
-app = FastAPI(title="AI Shift Handoff Assistant")
+import config
+import db
 
-OLLAMA_URL = "http://127.0.0.1:11434/v1/chat/completions"
-MODEL_NAME = "qwen2.5:0.5b"
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("handoff")
 
-class ShiftInput(BaseModel):
-    shift_name: str
-    raw_notes: str
+STATIC_DIR = Path(__file__).parent / "static"
+COOKIE_NAME = "handoff_session"
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 
-@app.get("/", response_class=HTMLResponse)
-async def serve_ui():
-    return """<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AI Shift Handoff Assistant</title>
-  <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; max-width: 760px; margin: 40px auto; padding: 0 20px; }
-    h1 { color: #38bdf8; margin-bottom: 6px; }
-    p.sub { color: #94a3b8; margin-top: 0; margin-bottom: 24px; }
-    label { display: block; font-weight: 600; margin-bottom: 6px; color: #cbd5e1; }
-    input, textarea { width: 100%; box-sizing: border-box; background: #1e293b; border: 1px solid #334155; color: #f8fafc; border-radius: 8px; padding: 12px; font-size: 15px; margin-bottom: 16px; }
-    button { background: #0284c7; color: white; border: none; padding: 12px 20px; font-size: 16px; font-weight: 600; border-radius: 8px; cursor: pointer; }
-    button:hover { background: #0369a1; }
-    button:disabled { background: #475569; cursor: not-allowed; }
-    .output { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 18px; margin-top: 24px; white-space: pre-wrap; line-height: 1.6; display: none; }
-  </style>
-</head>
-<body>
-  <h1>AI Shift Handoff Assistant</h1>
-  <p class="sub">Powered by Qwen 2.5 (0.5B) running locally on AWS EC2</p>
-  <label for="shift">Shift / Role</label>
-  <input id="shift" type="text" placeholder="e.g., Overnight Cashier (8 PM – 6 AM)" value="Overnight Shift (8 PM – 6 AM)" />
-  <label for="notes">Raw Shift Notes</label>
-  <textarea id="notes" rows="6" placeholder="Enter raw notes: register closeout, fuel tank readings, restocking, customer incidents, pending tasks..."></textarea>
-  <button id="btn" onclick="generateHandoff()">Generate Handoff Report</button>
-  <div id="result" class="output"></div>
-  <script>
-    async function generateHandoff() {
-      const btn = document.getElementById('btn');
-      const result = document.getElementById('result');
-      const shift_name = document.getElementById('shift').value.trim();
-      const raw_notes = document.getElementById('notes').value.trim();
-      if (!raw_notes) return alert('Please enter your shift notes first.');
-      btn.disabled = true;
-      btn.textContent = 'Generating summary...';
-      result.style.display = 'block';
-      result.textContent = 'Analyzing shift notes...';
-      try {
-        const res = await fetch('/api/handoff', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ shift_name, raw_notes })
-        });
-        const data = await res.json();
-        result.textContent = data.summary || data.detail || 'No response received.';
-      } catch (err) {
-        result.textContent = 'Error: ' + err.message;
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Generate Handoff Report';
-      }
+SYSTEM_PROMPT = (
+    "You are an operations assistant writing a shift handoff report for the incoming "
+    "worker at a retail store or gas station. Use only facts from the notes; do not invent "
+    "anything. Write exactly three sections with these headings:\n"
+    "1) Completed Tasks\n2) Issues / Alerts\n3) Action Items for Next Shift\n"
+    "Use short bullet points. If a section has nothing, write '- None reported'."
+)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db.init_db()
+    log.info("Database ready at %s; vLLM endpoint %s (model %s)", config.DB_PATH, config.VLLM_BASE_URL, config.VLLM_MODEL)
+    yield
+
+
+app = FastAPI(title="AI Shift Handoff Assistant", lifespan=lifespan)
+
+
+# ---------------------------------------------------------------- sessions
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def current_user(request: Request) -> dict:
+    """Return the signed-in user, or 401. Looked up in the database on every
+    request, so logout, expiry and account deletion take effect immediately."""
+    token = request.cookies.get(COOKIE_NAME)
+    if not token:
+        raise HTTPException(status_code=401, detail="Sign in required")
+    with db.get_conn() as conn:
+        row = conn.execute(
+            """SELECT u.id, u.username, u.role, s.expires_at
+                 FROM sessions s JOIN users u ON u.id = s.user_id
+                WHERE s.token_hash = ?""",
+            (_hash_token(token),),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=401, detail="Session is not valid; sign in again")
+        if datetime.fromisoformat(row["expires_at"]) < _now():
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (_hash_token(token),))
+            raise HTTPException(status_code=401, detail="Session expired; sign in again")
+    return {"id": row["id"], "username": row["username"], "role": row["role"]}
+
+
+def require_admin(user: dict = Depends(current_user)) -> dict:
+    if user["role"] != "admin":
+        log.warning("Denied admin action for user '%s' (role=%s)", user["username"], user["role"])
+        raise HTTPException(status_code=403, detail="Administrator role required")
+    return user
+
+
+# ---------------------------------------------------------------- pages
+
+@app.get("/")
+def index():
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/healthz")
+def healthz():
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- auth
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/api/login")
+def login(body: LoginIn, response: Response):
+    with db.get_conn() as conn:
+        user = conn.execute(
+            "SELECT id, username, role, password_hash FROM users WHERE username = ?",
+            (body.username.strip(),),
+        ).fetchone()
+        if user is None or not db.verify_password(body.password, user["password_hash"]):
+            log.info("Failed login for username '%s'", body.username.strip())
+            raise HTTPException(status_code=401, detail="Invalid username or password")
+        token = secrets.token_urlsafe(32)
+        expires = _now() + timedelta(hours=config.SESSION_HOURS)
+        conn.execute(
+            "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+            (_hash_token(token), user["id"], expires.isoformat()),
+        )
+    response.set_cookie(
+        COOKIE_NAME, token, httponly=True, samesite="strict",
+        secure=config.COOKIE_SECURE, max_age=config.SESSION_HOURS * 3600,
+    )
+    log.info("User '%s' signed in", user["username"])
+    return {"username": user["username"], "role": user["role"]}
+
+
+@app.post("/api/logout")
+def logout(request: Request, response: Response):
+    token = request.cookies.get(COOKIE_NAME)
+    if token:
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (_hash_token(token),))
+    response.delete_cookie(COOKIE_NAME)
+    return {"ok": True}
+
+
+@app.get("/api/me")
+def me(user: dict = Depends(current_user)):
+    return user
+
+
+# ---------------------------------------------------------------- admin
+
+class NewUserIn(BaseModel):
+    username: str
+    password: str
+
+
+@app.get("/api/admin/users")
+def list_users(admin: dict = Depends(require_admin)):
+    with db.get_conn() as conn:
+        rows = conn.execute("SELECT id, username, role, created_at FROM users ORDER BY id").fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/admin/users", status_code=201)
+def create_user(body: NewUserIn, admin: dict = Depends(require_admin)):
+    username = body.username.strip()
+    if not USERNAME_RE.match(username):
+        raise HTTPException(status_code=400, detail="Username must be 3-32 characters: letters, digits, '_', '.', '-'")
+    if len(body.password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+    with db.get_conn() as conn:
+        if conn.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
+            raise HTTPException(status_code=409, detail="That username is taken")
+        cur = conn.execute(
+            "INSERT INTO users (username, password_hash, role) VALUES (?, ?, 'user')",
+            (username, db.hash_password(body.password)),
+        )
+        new_id = cur.lastrowid
+    log.info("Admin '%s' created user '%s'", admin["username"], username)
+    return {"id": new_id, "username": username, "role": "user"}
+
+
+@app.delete("/api/admin/users/{user_id}")
+def delete_user(user_id: int, admin: dict = Depends(require_admin)):
+    with db.get_conn() as conn:
+        target = conn.execute("SELECT username, role FROM users WHERE id = ?", (user_id,)).fetchone()
+        if target is None:
+            raise HTTPException(status_code=404, detail="No such user")
+        if target["role"] != "user":
+            raise HTTPException(status_code=400, detail="Only regular user accounts can be deleted here")
+        # Explicit deletes (the foreign keys also cascade) so the effect is obvious:
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM reports WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+    log.info("Admin '%s' deleted user '%s' and all their sessions", admin["username"], target["username"])
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- model
+
+class ShiftIn(BaseModel):
+    shift_name: str = Field(min_length=1, max_length=200)
+    raw_notes: str = Field(min_length=1, max_length=6000)
+
+
+async def call_vllm(shift_name: str, raw_notes: str) -> dict:
+    """Send one chat request to the private vLLM OpenAI-compatible endpoint."""
+    headers = {"Authorization": f"Bearer {config.VLLM_API_KEY}"} if config.VLLM_API_KEY else {}
+    payload = {
+        "model": config.VLLM_MODEL,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": f"Shift: {shift_name}\nRaw notes:\n{raw_notes}"},
+        ],
+        "temperature": 0.2,
+        "max_tokens": config.VLLM_MAX_TOKENS,
     }
-  </script>
-</body>
-</html>"""
+    async with httpx.AsyncClient(timeout=config.VLLM_TIMEOUT_SECONDS) as client:
+        resp = await client.post(f"{config.VLLM_BASE_URL}/chat/completions", json=payload, headers=headers)
+        resp.raise_for_status()
+        return resp.json()
+
 
 @app.post("/api/handoff")
-async def create_handoff(payload: ShiftInput):
-    system_prompt = (
-        "You are an operations assistant creating a concise, clear shift handoff report "
-        "for the incoming team. Organize the notes into three short sections: "
-        "1) Completed Tasks, 2) Issues / Alerts, and 3) Action Items for Next Shift."
-    )
-    user_prompt = f"Shift: {payload.shift_name}\nRaw Notes:\n{payload.raw_notes}"
+async def generate_handoff(body: ShiftIn, user: dict = Depends(current_user)):
+    start = time.perf_counter()
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
-                OLLAMA_URL,
-                json={
-                    "model": MODEL_NAME,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "temperature": 0.3,
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            return {"summary": data["choices"][0]["message"]["content"]}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Inference error: {str(e)}")
+        data = await call_vllm(body.shift_name, body.raw_notes)
+    except httpx.HTTPError as e:
+        log.error("vLLM request failed for user '%s': %r", user["username"], e)
+        raise HTTPException(status_code=502, detail="The model server is unavailable. Try again shortly.")
+    elapsed_ms = int((time.perf_counter() - start) * 1000)
+    usage = data.get("usage") or {}
+    # This log line is the request trace used in the README's measurement section.
+    log.info(
+        "vLLM trace: user=%s model=%s request_id=%s prompt_tokens=%s completion_tokens=%s elapsed_ms=%d",
+        user["username"], data.get("model"), data.get("id"),
+        usage.get("prompt_tokens"), usage.get("completion_tokens"), elapsed_ms,
+    )
+    return {
+        "summary": data["choices"][0]["message"]["content"],
+        "model": data.get("model", config.VLLM_MODEL),
+        "elapsed_ms": elapsed_ms,
+        "usage": usage,
+    }
+
+
+# ---------------------------------------------------------------- reports
+
+class ReportIn(BaseModel):
+    shift_name: str = Field(min_length=1, max_length=200)
+    raw_notes: str = Field(min_length=1, max_length=6000)
+    summary: str = Field(min_length=1, max_length=20000)
+    model: str = Field(default=config.VLLM_MODEL, max_length=200)
+    elapsed_ms: int | None = None
+
+
+@app.post("/api/reports", status_code=201)
+def save_report(body: ReportIn, user: dict = Depends(current_user)):
+    with db.get_conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO reports (user_id, shift_name, raw_notes, summary, model, elapsed_ms)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (user["id"], body.shift_name, body.raw_notes, body.summary, body.model, body.elapsed_ms),
+        )
+        report_id = cur.lastrowid
+    log.info("User '%s' saved report %d", user["username"], report_id)
+    return {"id": report_id}
+
+
+@app.get("/api/reports")
+def list_reports(user: dict = Depends(current_user)):
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, shift_name, created_at FROM reports WHERE user_id = ? ORDER BY id DESC",
+            (user["id"],),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/reports/{report_id}")
+def get_report(report_id: int, user: dict = Depends(current_user)):
+    with db.get_conn() as conn:
+        row = conn.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
+    # Ownership check on the server: someone else's report looks the same as a missing one.
+    if row is None or row["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Report not found")
+    return dict(row)

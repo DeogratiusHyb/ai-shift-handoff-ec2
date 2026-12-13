@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Shift Handoff Assistant</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; max-width: 820px; margin: 32px auto; padding: 0 20px; }
+    h1 { color: #38bdf8; margin: 0 0 4px; }
+    h2 { color: #e2e8f0; font-size: 18px; margin: 28px 0 10px; }
+    p.sub { color: #94a3b8; margin: 0 0 20px; }
+    label { display: block; font-weight: 600; margin-bottom: 6px; color: #cbd5e1; }
+    input, textarea { width: 100%; box-sizing: border-box; background: #1e293b; border: 1px solid #334155; color: #f8fafc; border-radius: 8px; padding: 11px; font-size: 15px; margin-bottom: 14px; font-family: inherit; }
+    button { background: #0284c7; color: #fff; border: none; padding: 10px 18px; font-size: 15px; font-weight: 600; border-radius: 8px; cursor: pointer; }
+    button:hover { background: #0369a1; }
+    button:disabled { background: #475569; cursor: not-allowed; }
+    button.secondary { background: #334155; }
+    button.danger { background: #b91c1c; padding: 6px 12px; font-size: 13px; }
+    .bar { display: flex; justify-content: space-between; align-items: center; background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 10px 14px; margin-bottom: 18px; }
+    .output { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 16px; margin-top: 16px; white-space: pre-wrap; line-height: 1.55; }
+    .meta { color: #94a3b8; font-size: 13px; margin-top: 8px; }
+    .msg { margin: 10px 0; font-size: 14px; }
+    .err { color: #fca5a5; } .ok { color: #86efac; }
+    ul.list { list-style: none; padding: 0; margin: 0; }
+    ul.list li { display: flex; justify-content: space-between; align-items: center; background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 9px 12px; margin-bottom: 6px; }
+    ul.list li a { color: #7dd3fc; cursor: pointer; text-decoration: none; }
+    .row { display: flex; gap: 10px; } .row > * { flex: 1; }
+    .hidden { display: none; }
+    .badge { background: #0c4a6e; color: #bae6fd; border-radius: 6px; padding: 2px 8px; font-size: 12px; margin-left: 6px; }
+  </style>
+</head>
+<body>
+  <h1>AI Shift Handoff Assistant</h1>
+  <p class="sub">Turns raw shift notes into a handoff report, using a private Qwen 2.5 model served by vLLM on AWS EC2.</p>
+
+  <!-- Sign-in -->
+  <section id="loginView" class="hidden">
+    <h2>Sign in</h2>
+    <label for="loginUser">Username</label>
+    <input id="loginUser" autocomplete="username" />
+    <label for="loginPass">Password</label>
+    <input id="loginPass" type="password" autocomplete="current-password" />
+    <button id="loginBtn">Sign in</button>
+    <div id="loginMsg" class="msg err"></div>
+  </section>
+
+  <!-- Signed-in app -->
+  <section id="appView" class="hidden">
+    <div class="bar">
+      <span>Signed in as <strong id="whoName"></strong><span id="whoRole" class="badge"></span></span>
+      <button class="secondary" id="logoutBtn">Log out</button>
+    </div>
+
+    <h2>New handoff report</h2>
+    <label for="shift">Shift / role</label>
+    <input id="shift" value="Overnight Cashier (8 PM – 6 AM)" />
+    <label for="notes">Raw shift notes</label>
+    <textarea id="notes" rows="7" placeholder="Register closeout, fuel readings, restocking, customer incidents, anything still pending..."></textarea>
+    <button id="genBtn">Generate handoff report</button>
+    <div id="genMsg" class="msg"></div>
+    <div id="result" class="hidden">
+      <div id="resultText" class="output"></div>
+      <div id="resultMeta" class="meta"></div>
+      <p><button id="saveBtn">Save report</button></p>
+    </div>
+
+    <h2>My saved reports</h2>
+    <ul id="reportList" class="list"></ul>
+    <div id="reportView" class="hidden">
+      <div id="reportHeader" class="meta"></div>
+      <div id="reportText" class="output"></div>
+    </div>
+
+    <!-- Admin only (the server enforces this too) -->
+    <div id="adminPanel" class="hidden">
+      <h2>Manage users (admin)</h2>
+      <div class="row">
+        <input id="newUser" placeholder="New username" autocomplete="off" />
+        <input id="newPass" type="password" placeholder="Password (8+ characters)" autocomplete="new-password" />
+      </div>
+      <button id="createBtn">Create regular user</button>
+      <div id="adminMsg" class="msg"></div>
+      <ul id="userList" class="list"></ul>
+    </div>
+  </section>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let me = null;
+let lastResult = null;
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    credentials: 'same-origin',
+    headers: opts.body ? { 'Content-Type': 'application/json' } : {},
+    ...opts,
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  let data = null;
+  try { data = await res.json(); } catch (_) {}
+  if (res.status === 401 && path !== '/api/login') { showLogin('Your session has ended. Please sign in again.'); }
+  if (!res.ok) { const e = new Error((data && data.detail) || res.statusText); e.status = res.status; throw e; }
+  return data;
+}
+
+function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+function showLogin(msg = '') {
+  me = null;
+  $('appView').classList.add('hidden');
+  $('loginView').classList.remove('hidden');
+  $('loginMsg').textContent = msg;
+}
+
+async function showApp() {
+  $('loginView').classList.add('hidden');
+  $('appView').classList.remove('hidden');
+  $('whoName').textContent = me.username;
+  $('whoRole').textContent = me.role;
+  $('adminPanel').classList.toggle('hidden', me.role !== 'admin');
+  $('result').classList.add('hidden');
+  $('reportView').classList.add('hidden');
+  await loadReports();
+  if (me.role === 'admin') await loadUsers();
+}
+
+$('loginBtn').onclick = async () => {
+  try {
+    me = await api('/api/login', { method: 'POST', body: { username: $('loginUser').value, password: $('loginPass').value } });
+    $('loginPass').value = '';
+    await showApp();
+  } catch (e) { $('loginMsg').textContent = e.message; }
+};
+$('loginPass').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('loginBtn').click(); });
+
+$('logoutBtn').onclick = async () => { await api('/api/logout', { method: 'POST' }).catch(() => {}); showLogin('You have logged out.'); };
+
+$('genBtn').onclick = async () => {
+  const shift_name = $('shift').value.trim(), raw_notes = $('notes').value.trim();
+  if (!raw_notes) { $('genMsg').textContent = 'Enter your shift notes first.'; return; }
+  $('genBtn').disabled = true; $('genBtn').textContent = 'Generating (this can take a minute on CPU)...';
+  $('genMsg').textContent = ''; $('result').classList.add('hidden');
+  try {
+    const r = await api('/api/handoff', { method: 'POST', body: { shift_name, raw_notes } });
+    lastResult = { shift_name, raw_notes, summary: r.summary, model: r.model, elapsed_ms: r.elapsed_ms };
+    $('resultText').textContent = r.summary;
+    const t = r.usage && r.usage.completion_tokens ? `, ${r.usage.completion_tokens} tokens generated` : '';
+    $('resultMeta').textContent = `Model: ${r.model} · ${(r.elapsed_ms / 1000).toFixed(1)} s${t}`;
+    $('result').classList.remove('hidden');
+    $('saveBtn').disabled = false; $('saveBtn').textContent = 'Save report';
+  } catch (e) { $('genMsg').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  finally { $('genBtn').disabled = false; $('genBtn').textContent = 'Generate handoff report'; }
+};
+
+$('saveBtn').onclick = async () => {
+  if (!lastResult) return;
+  try {
+    await api('/api/reports', { method: 'POST', body: lastResult });
+    $('saveBtn').disabled = true; $('saveBtn').textContent = 'Saved';
+    await loadReports();
+  } catch (e) { $('genMsg').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+};
+
+async function loadReports() {
+  const items = await api('/api/reports');
+  $('reportList').innerHTML = items.length ? '' : '<li>No saved reports yet.</li>';
+  for (const r of items) {
+    const li = document.createElement('li');
+    li.innerHTML = `<a>#${r.id} · ${esc(r.shift_name)}</a><span class="meta">${esc(r.created_at)} UTC</span>`;
+    li.querySelector('a').onclick = () => openReport(r.id);
+    $('reportList').appendChild(li);
+  }
+}
+
+async function openReport(id) {
+  try {
+    const r = await api(`/api/reports/${id}`);
+    $('reportHeader').textContent = `Report #${r.id} · ${r.shift_name} · saved ${r.created_at} UTC · ${r.model}`;
+    $('reportText').textContent = r.summary;
+    $('reportView').classList.remove('hidden');
+  } catch (e) { if (e.status !== 401) alert(e.message); }
+}
+
+async function loadUsers() {
+  const users = await api('/api/admin/users');
+  $('userList').innerHTML = '';
+  for (const u of users) {
+    const li = document.createElement('li');
+    li.innerHTML = `<span>${esc(u.username)} <span class="badge">${esc(u.role)}</span></span>`;
+    if (u.role === 'user') {
+      const b = document.createElement('button');
+      b.className = 'danger'; b.textContent = 'Delete';
+      b.onclick = async () => {
+        if (!confirm(`Delete user '${u.username}'? Their sessions and saved reports are removed.`)) return;
+        try { await api(`/api/admin/users/${u.id}`, { method: 'DELETE' }); $('adminMsg').innerHTML = `<span class="ok">Deleted ${esc(u.username)}.</span>`; await loadUsers(); }
+        catch (e) { $('adminMsg').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+      };
+      li.appendChild(b);
+    }
+    $('userList').appendChild(li);
+  }
+}
+
+$('createBtn').onclick = async () => {
+  try {
+    const u = await api('/api/admin/users', { method: 'POST', body: { username: $('newUser').value, password: $('newPass').value } });
+    $('adminMsg').innerHTML = `<span class="ok">Created regular user '${esc(u.username)}'.</span>`;
+    $('newUser').value = ''; $('newPass').value = '';
+    await loadUsers();
+  } catch (e) { $('adminMsg').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+};
+
+// On load: resume an existing session if the server still accepts it.
+api('/api/me').then((u) => { me = u; showApp(); }).catch(() => showLogin());
+</script>
+</body>
+</html>
