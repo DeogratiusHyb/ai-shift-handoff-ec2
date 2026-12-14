@@ -2,7 +2,7 @@
 
 CSC/DA/AI 410/510 Fall 2026 · Take-home final project · Deogratius (GitHub: `DeogratiusHyb`)
 
-A cloud web app where a shift worker signs in, pastes rough end-of-shift notes, and gets a structured handoff report from an open-weight model (`Qwen/Qwen2.5-0.5B-Instruct`) served privately by **vLLM** on AWS EC2. Reports are saved per user in a database and can be reopened later.
+A cloud web app where a shift worker signs in, pastes rough end-of-shift notes, and gets a structured handoff report from an open-weight model (`Qwen/Qwen2.5-1.5B-Instruct`) served privately by **vLLM** on AWS EC2. Reports are saved per user in a database and can be reopened later.
 
 ---
 
@@ -34,14 +34,14 @@ A cloud web app where a shift worker signs in, pastes rough end-of-shift notes, 
 
 ## 2. Architecture
 
-Everything runs on **one EC2 instance** (`t3.small`, Ubuntu 24.04). Only the FastAPI app listens on a public interface.
+Everything runs on **one EC2 instance** (`m7i-flex.large`: 2 vCPUs, 8 GB RAM, Ubuntu 24.04, free-plan eligible). Only the FastAPI app listens on a public interface.
 
 ```mermaid
 flowchart LR
     B["User's browser<br/>(anywhere on the internet)"] -- "HTTP :8000<br/>(only public endpoint)" --> A
-    subgraph EC2["AWS EC2 instance (t3.small, Ubuntu 24.04) — security group allows 22 and 8000 only"]
+    subgraph EC2["AWS EC2 instance (m7i-flex.large, Ubuntu 24.04) — security group allows 22 and 8000 only"]
         A["FastAPI app (uvicorn, 0.0.0.0:8000)<br/>• sign-in, sessions, roles<br/>• admin user management<br/>• save / retrieve reports"]
-        V["vLLM OpenAI-compatible server<br/>127.0.0.1:8001 (+ API key)<br/>Qwen/Qwen2.5-0.5B-Instruct on CPU"]
+        V["vLLM OpenAI-compatible server<br/>127.0.0.1:8001 (+ API key)<br/>Qwen/Qwen2.5-1.5B-Instruct on CPU"]
         D[("SQLite database<br/>/home/ubuntu/handoff-app/handoff.db<br/>(EBS disk; not served over HTTP)")]
         A -- "POST /v1/chat/completions" --> V
         A -- "SQL (users, sessions, reports)" --> D
@@ -88,9 +88,9 @@ Request path for one report: browser → `POST /api/handoff` (session cookie che
 ## 3. Deploy and run
 
 ### 3.1 Launch the instance
-1. EC2 → Launch instance: **Ubuntu 24.04**, **t3.small** (free-tier eligible), 30 GB gp3 disk, a key pair.
+1. EC2 → Launch instance: **Ubuntu 24.04**, **m7i-flex.large** (free-plan eligible on accounts created after July 15, 2025), 30 GB gp3 disk, a key pair.
 2. Security group inbound rules: **SSH 22** (preferably *My IP*), **Custom TCP 8000** from `0.0.0.0/0`. Do **not** open 8001.
-3. SSH in (or use EC2 Instance Connect in the browser). Add swap, since 2 GB RAM is tight for vLLM:
+3. SSH in (or use EC2 Instance Connect in the browser). Add swap as a safety margin for vLLM:
    ```bash
    sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
    echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
@@ -119,7 +119,7 @@ Required settings (see `.env.example`): `VLLM_MODEL`, `VLLM_BASE_URL`, `VLLM_API
 ```bash
 sudo cp deploy/vllm.service deploy/handoff-app.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now vllm          # first start downloads the model (~1 GB) and can take several minutes
+sudo systemctl enable --now vllm          # first start downloads the model (~3 GB) and can take several minutes
 journalctl -u vllm -f                     # wait for "Application startup complete", then Ctrl+C
 
 # Check the private endpoint from the instance itself:
@@ -175,11 +175,11 @@ It returns `403`, and the admin's user list does not contain `sneaky`.
 
 **Request trace.** Each model call writes one log line in the app (`journalctl -u handoff-app | grep "vLLM trace"`), for example:
 ```
-_TODO: paste your line, e.g. vLLM trace: user=cashier1 model=Qwen/Qwen2.5-0.5B-Instruct request_id=chatcmpl-... prompt_tokens=... completion_tokens=... elapsed_ms=..._
+_TODO: paste your line, e.g. vLLM trace: user=cashier1 model=Qwen/Qwen2.5-1.5B-Instruct request_id=chatcmpl-... prompt_tokens=... completion_tokens=... elapsed_ms=..._
 ```
-- **Model:** `Qwen/Qwen2.5-0.5B-Instruct` (reported by vLLM in the response).
+- **Model:** `Qwen/Qwen2.5-1.5B-Instruct` (reported by vLLM in the response).
 - **What was measured:** `elapsed_ms` is wall-clock time inside the FastAPI process from sending `POST /v1/chat/completions` to vLLM until the full (non-streamed) response arrived. It covers prompt processing plus generating every output token on 2 vCPUs. It excludes the browser↔app network time.
-- **Observation:** _TODO: e.g. "XX s for YY completion tokens ≈ Z tokens/s on a t3.small."_ The matching request also appears in `journalctl -u vllm`.
+- **Observation:** _TODO: e.g. "XX s for YY completion tokens ≈ Z tokens/s on an m7i-flex.large."_ The matching request also appears in `journalctl -u vllm`.
 
 **Design decision: what limits throughput at 20× load?** vLLM on CPU. In the trace above, the model call accounts for almost all of the request time (_TODO_ s), while the database work (a session lookup plus one insert) takes milliseconds. vLLM batches concurrent requests, but on 2 vCPUs with no GPU, generation is compute-bound, and `--max-num-seqs 4` with a 1 GB KV cache lets only 4 requests run at once. With 20 users submitting together, the rest queue, so the last one would wait several times the single-request time and could hit the app's 300 s timeout. The FastAPI app is async, so it would keep serving logins and saved reports meanwhile, and SQLite (WAL mode) handles that read-heavy traffic easily. The fix would be a GPU instance (e.g. g4dn) or a separate inference instance behind the app, rather than scaling the web tier.
 
@@ -187,8 +187,10 @@ _TODO: paste your line, e.g. vLLM trace: user=cashier1 model=Qwen/Qwen2.5-0.5B-I
 
 ## 5. Known limitations
 - Plain HTTP on port 8000: passwords cross the network unencrypted. Production would put the app behind HTTPS (e.g. a load balancer with an ACM certificate) and set `COOKIE_SECURE=1`.
-- One instance runs everything, so it is a single point of failure, and the small model sometimes misfiles an item or repeats a note. That's why the user reviews the report before saving.
-- CPU inference is slow (see measurement). 2 GB RAM forces swap use. An `m7i-flex.large` (8 GB, also free-plan eligible on new accounts) would be faster.
+- One instance runs everything, so it is a single point of failure, and a small model can still misfile an item or add a detail. That's why the user reviews the report before saving.
+- CPU inference is slow (see measurement); a GPU instance would be far faster but is not free-tier.
+- The first deployment used a `t3.small` (2 GB RAM). vLLM could not fit: the warm-up crawled in swap and startup failed with *Available memory … (0.16/1.86 GiB) … is less than requested memory for kv (1.0 GiB)*. Resizing the same instance to `m7i-flex.large` (8 GB) fixed it.
+- Model choice: `Qwen2.5-0.5B-Instruct` answered in about 12 s but kept inventing facts (for *"paid cleaner, 20$ shortage, bought plastic bags, bought printing papers"* it reported paid utility bills and a card left in the drawer), even with a stricter prompt and a worked example. The app now uses `Qwen2.5-1.5B-Instruct`, which follows the notes more closely at the cost of slower answers. The user still reviews each report before saving.
 
 ## 6. Troubleshooting
 - **`vllm --version` → `PackageNotFoundError: No package metadata was found for vllm`.** The CPU wheel registers itself as `vllm-cpu`. Run `/home/ubuntu/venv/bin/python deploy/fix_vllm_metadata.py` (the service does this automatically on start).

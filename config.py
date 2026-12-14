@@ -7,7 +7,7 @@ import os
 
 # Private vLLM server (bound to 127.0.0.1 on the EC2 host, never exposed publicly).
 VLLM_BASE_URL = os.getenv("VLLM_BASE_URL", "http://127.0.0.1:8001/v1")
-VLLM_MODEL = os.getenv("VLLM_MODEL", "Qwen/Qwen2.5-0.5B-Instruct")
+VLLM_MODEL = os.getenv("VLLM_MODEL", "Qwen/Qwen2.5-1.5B-Instruct")
 VLLM_API_KEY = os.getenv("VLLM_API_KEY", "")  # must match vLLM's --api-key
 VLLM_TIMEOUT_SECONDS = float(os.getenv("VLLM_TIMEOUT_SECONDS", "300"))
 VLLM_MAX_TOKENS = int(os.getenv("VLLM_MAX_TOKENS", "300"))
