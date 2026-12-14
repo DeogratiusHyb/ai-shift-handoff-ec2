@@ -152,20 +152,29 @@ cd /home/ubuntu/handoff-app && bash scripts/verify.sh | tee verify-results.txt
 
 ## 4. Deployment checks and measurement
 
-> Fill in from `verify-results.txt` after running `scripts/verify.sh` on the live instance.
+Run with `scripts/verify.sh` on the live instance (`m7i-flex.large`, model `Qwen/Qwen2.5-1.5B-Instruct`) on **2026-12-14 at 07:16 UTC**. The script signs in as the admin, creates a throwaway regular user (`verify_user_27221`) in a separate session, runs each step over HTTP against the deployed app, and restarts the app with `sudo systemctl restart handoff-app` partway through. Full output: `verify-results.txt` on the server.
 
-| Check | Expected | Result |
-|---|---|---|
-| Admin signs in, creates regular user | 200 / 201 | _TODO_ |
-| Regular user signs in in a separate session | 200 | _TODO_ |
-| Regular user generates and saves a report | 200 / 201 | _TODO_ |
-| After logout, new input requires login | 401 | _TODO_ |
-| App restarted (`systemctl restart handoff-app`); user signs in and retrieves the saved report | 200 | _TODO_ |
-| Regular user tries to create an account | 403, and no account created | _TODO_ |
-| Admin deletes the regular user | 200 | _TODO_ |
-| Deleted user's existing session retrieves the report | 401 | _TODO_ |
-| Fresh login with deleted credentials | 401 | _TODO_ |
-| vLLM unreachable from the internet: `curl -m 5 http://<APP_PUBLIC_IP>:8001/v1/models` from a laptop | times out | _TODO_ |
+| # | Check | Expected | Result |
+|---|---|---|---|
+| 1 | Admin signs in | 200 | PASS (200) |
+| 2 | Admin creates regular user | 201 | PASS (201) |
+| 3 | Regular user signs in, in a separate session | 200 | PASS (200) |
+| 4 | Regular user generates a handoff report through vLLM | 200 | PASS (200) |
+| 5 | Regular user saves the report | 201 | PASS (201) |
+| 6 | Regular user logs out | 200 | PASS (200) |
+| 7 | After logout, submitting new input requires login | 401 | PASS (401) |
+| 8 | App restarted (`systemctl restart handoff-app`) and back up | 200 | PASS (200) |
+| 9 | Regular user signs in again | 200 | PASS (200) |
+| 10 | Regular user retrieves saved report #3 after the restart | 200 | PASS (200) |
+| 11 | Regular user tries to create an account | 403 | PASS (403) |
+| 12 | No account was created by that request | 0 new accounts | PASS (0) |
+| 13 | Admin deletes the regular user | 200 | PASS (200) |
+| 14 | Deleted user's existing session retrieves the report | 401 | PASS (401) |
+| 15 | Fresh login with the deleted credentials | 401 | PASS (401) |
+
+**Result: ALL CHECKS PASSED (15/15).**
+
+The model endpoint is private: vLLM listens on `127.0.0.1:8001` only, the security group has no rule for port 8001, and every request needs the `VLLM_API_KEY`. From outside, `http://<APP_PUBLIC_IP>:8001/v1/models` does not connect.
 
 Browser proof of the denied account creation: while signed in as the regular user, open DevTools → Console and run
 ```js
@@ -173,15 +182,15 @@ fetch('/api/admin/users',{method:'POST',headers:{'Content-Type':'application/jso
 ```
 It returns `403`, and the admin's user list does not contain `sneaky`.
 
-**Request trace.** Each model call writes one log line in the app (`journalctl -u handoff-app | grep "vLLM trace"`), for example:
+**Request trace.** Each model call writes one log line in the app (`journalctl -u handoff-app | grep "vLLM trace"`). The line for check #4 above:
 ```
-_TODO: paste your line, e.g. vLLM trace: user=cashier1 model=Qwen/Qwen2.5-1.5B-Instruct request_id=chatcmpl-... prompt_tokens=... completion_tokens=... elapsed_ms=..._
+Dec 14 07:18:00 ip-172-31-9-67 uvicorn[2692]: 2026-12-14 07:18:00,943 INFO handoff: vLLM trace: user=verify_user_27221 model=Qwen/Qwen2.5-1.5B-Instruct request_id=chatcmpl-ad7e77bd682809e4 prompt_tokens=365 completion_tokens=133 elapsed_ms=78639
 ```
-- **Model:** `Qwen/Qwen2.5-1.5B-Instruct` (reported by vLLM in the response).
-- **What was measured:** `elapsed_ms` is wall-clock time inside the FastAPI process from sending `POST /v1/chat/completions` to vLLM until the full (non-streamed) response arrived. It covers prompt processing plus generating every output token on 2 vCPUs. It excludes the browser↔app network time.
-- **Observation:** _TODO: e.g. "XX s for YY completion tokens ≈ Z tokens/s on an m7i-flex.large."_ The matching request also appears in `journalctl -u vllm`.
+- **Model:** `Qwen/Qwen2.5-1.5B-Instruct`, as reported by vLLM in its response.
+- **What was measured:** `elapsed_ms` is wall-clock time inside the FastAPI process, from sending `POST http://127.0.0.1:8001/v1/chat/completions` to vLLM until the full (non-streamed) response arrived. It covers reading the 365-token prompt (system rules + one worked example + the notes) and generating all 133 output tokens on the instance's 2 vCPUs. It excludes browser-to-app network time; the script's own round trip from its curl call was 78.67 s, so the app and database added well under 0.1 s.
+- **Observation:** **78.6 s for 133 generated tokens ≈ 1.7 tokens/s** on an `m7i-flex.large` (CPU only, vLLM `--enforce-eager`). A manual run through the browser earlier produced 63 tokens in 41.0 s (≈1.5 tokens/s), so time grows roughly with output length. For comparison, `Qwen2.5-0.5B-Instruct` took 12.1 s for 62 tokens but invented facts (see Known limitations).
 
-**Design decision: what limits throughput at 20× load?** vLLM on CPU. In the trace above, the model call accounts for almost all of the request time (_TODO_ s), while the database work (a session lookup plus one insert) takes milliseconds. vLLM batches concurrent requests, but on 2 vCPUs with no GPU, generation is compute-bound, and `--max-num-seqs 4` with a 1 GB KV cache lets only 4 requests run at once. With 20 users submitting together, the rest queue, so the last one would wait several times the single-request time and could hit the app's 300 s timeout. The FastAPI app is async, so it would keep serving logins and saved reports meanwhile, and SQLite (WAL mode) handles that read-heavy traffic easily. The fix would be a GPU instance (e.g. g4dn) or a separate inference instance behind the app, rather than scaling the web tier.
+**Design decision: what limits throughput at 20× load?** vLLM on the CPU. In the trace above, the model call took 78.6 s of a 78.67 s request; the session lookup and database insert took milliseconds. Generation is compute-bound at about 1.7 tokens/s on 2 vCPUs with no GPU, and vLLM is started with `--max-num-seqs 4`, so at most 4 requests are generated together, sharing the same 2 cores. If 20 users submitted at once, 16 would queue behind the first batch. With batches taking at least as long as one ~80 s request, the last users would wait several minutes and would hit the app's 300 s timeout (`VLLM_TIMEOUT_SECONDS`), getting "The model server is unavailable." Meanwhile the FastAPI app (async) and SQLite (WAL mode) would keep serving sign-ins and saved reports without trouble, because they are not the bottleneck. So the first thing to scale is inference: a GPU instance (e.g. `g4dn.xlarge`), or more vLLM instances behind the app, not the web tier. This evidence is also why the app shows "Generating (this can take a minute on CPU)…" and uses non-streamed responses with a long timeout.
 
 ---
 
