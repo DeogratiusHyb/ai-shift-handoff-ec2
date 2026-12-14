@@ -32,11 +32,30 @@ COOKIE_NAME = "handoff_session"
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 
 SYSTEM_PROMPT = (
-    "You are an operations assistant writing a shift handoff report for the incoming "
-    "worker at a retail store or gas station. Use only facts from the notes; do not invent "
-    "anything. Write exactly three sections with these headings:\n"
-    "1) Completed Tasks\n2) Issues / Alerts\n3) Action Items for Next Shift\n"
-    "Use short bullet points. If a section has nothing, write '- None reported'."
+    "You turn a store worker's rough end-of-shift notes into a handoff report.\n"
+    "Rules:\n"
+    "- Use ONLY facts written in the notes. Never add details, numbers, reasons, causes or "
+    "people that are not in the notes.\n"
+    "- Keep each bullet short. Restate the note; do not explain it.\n"
+    "- Plain text only. No Markdown: no #, no **, no bold.\n"
+    "- Put each note in the section where it fits. For each issue, add one action item to "
+    "follow up on it, without inventing new details.\n"
+    "- If a section has nothing, write '- None reported'.\n"
+    "Use exactly these three headings:\n"
+    "Completed Tasks:\nIssues / Alerts:\nAction Items for Next Shift:"
+)
+
+# One worked example. Small models follow an example far better than rules alone.
+EXAMPLE_NOTES = (
+    "Shift: Overnight Cashier\nRaw notes:\n"
+    "mopped floors, pump 2 printer out of paper, restocked milk, drawer over by $5, "
+    "coca-cola delivery expected 7am"
+)
+EXAMPLE_REPORT = (
+    "Completed Tasks:\n- Mopped the floors\n- Restocked milk\n"
+    "Issues / Alerts:\n- Pump 2 printer is out of paper\n- Cash drawer was over by $5\n"
+    "Action Items for Next Shift:\n- Refill the paper in the pump 2 printer\n"
+    "- Check the $5 drawer overage\n- Receive the Coca-Cola delivery expected at 7 AM"
 )
 
 
@@ -209,9 +228,11 @@ async def call_vllm(shift_name: str, raw_notes: str) -> dict:
         "model": config.VLLM_MODEL,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": EXAMPLE_NOTES},
+            {"role": "assistant", "content": EXAMPLE_REPORT},
             {"role": "user", "content": f"Shift: {shift_name}\nRaw notes:\n{raw_notes}"},
         ],
-        "temperature": 0.2,
+        "temperature": 0.0,
         "max_tokens": config.VLLM_MAX_TOKENS,
     }
     async with httpx.AsyncClient(timeout=config.VLLM_TIMEOUT_SECONDS) as client:

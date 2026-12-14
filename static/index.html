@@ -103,6 +103,9 @@ async function api(path, opts = {}) {
   return data;
 }
 
+// The model sometimes still writes Markdown (### headings, **bold**); show plain text.
+function clean(t) { return String(t).replace(/^\s*#{1,6}\s*/gm, '').replace(/\*\*|__/g, '').trim(); }
+
 function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 function showLogin(msg = '') {
@@ -143,7 +146,7 @@ $('genBtn').onclick = async () => {
   try {
     const r = await api('/api/handoff', { method: 'POST', body: { shift_name, raw_notes } });
     lastResult = { shift_name, raw_notes, summary: r.summary, model: r.model, elapsed_ms: r.elapsed_ms };
-    $('resultText').textContent = r.summary;
+    $('resultText').textContent = clean(r.summary);
     const t = r.usage && r.usage.completion_tokens ? `, ${r.usage.completion_tokens} tokens generated` : '';
     $('resultMeta').textContent = `Model: ${r.model} · ${(r.elapsed_ms / 1000).toFixed(1)} s${t}`;
     $('result').classList.remove('hidden');
@@ -176,7 +179,7 @@ async function openReport(id) {
   try {
     const r = await api(`/api/reports/${id}`);
     $('reportHeader').textContent = `Report #${r.id} · ${r.shift_name} · saved ${r.created_at} UTC · ${r.model}`;
-    $('reportText').textContent = r.summary;
+    $('reportText').textContent = clean(r.summary);
     $('reportView').classList.remove('hidden');
   } catch (e) { if (e.status !== 401) alert(e.message); }
 }
