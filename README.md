@@ -1,6 +1,6 @@
 # AI Shift Handoff Assistant
 
-CSC/DA/AI 410/510 Fall 2026 · Take-home final project · Deogratius (GitHub: `DeogratiusHyb`)
+CSC/DA/AI 410/510 Fall 2026 · Take-home final project · Deogratius Nshimiyimana (GitHub: `DeogratiusHyb`)
 
 A cloud web app where a shift worker signs in, pastes rough end-of-shift notes, and gets a structured handoff report from an open-weight model (`Qwen/Qwen2.5-1.5B-Instruct`) served privately by **vLLM** on AWS EC2. Reports are saved per user in a database and can be reopened later.
 
@@ -8,11 +8,11 @@ A cloud web app where a shift worker signs in, pastes rough end-of-shift notes, 
 
 ## 1. Proposal
 
-**User.** An overnight cashier at a gas station or convenience store who hands the store over to the morning shift.
+**User.** My user is an overnight cashier at a gas station or convenience store who has to hand the store over to the morning shift.
 
-**What they are trying to do.** Tell the next person, quickly and completely, what got done, what went wrong, and what still needs doing (a broken pump, a short drawer, a delivery to check in).
+**What they are trying to do.** At the end of the shift, they need to tell the next person what got done, what went wrong, and what still needs attention, like a short cash drawer, a broken pump, or a delivery coming in.
 
-**What makes it difficult today.** At 6 AM, tired, the handoff is a few scribbled lines in a notebook or a rushed verbal summary. Important items get buried or forgotten ("pump 4 card reader is down, ticket number is…"), and nobody can look back at last Tuesday's handoff. Store staff also have no IT support or computer of their own to run an AI model on.
+**What makes it difficult today.** By 6 AM the cashier is tired, so the handoff usually ends up as a few messy lines in a notebook or a quick verbal update. Important things get missed, and there's no easy way to look back at what happened on an earlier shift. A store also doesn't have its own server or IT person to run an AI model, which is why this project runs the model in the cloud instead.
 
 **Example walkthrough.**
 1. The cashier signs in on the store's shared PC or their phone at `http://<APP_PUBLIC_IP>:8000`.
@@ -215,4 +215,6 @@ Dec 14 07:18:00 ip-172-31-9-67 uvicorn[2692]: 2026-12-14 07:18:00,943 INFO hando
 `tests/test_app.py` runs the whole verification sequence with vLLM stubbed out, including a simulated restart (a new app instance on the same database file).
 
 ## 8. AI use disclosure
-AI tools were used to build this project. Google Gemini helped with the first prototype and the initial EC2/vLLM setup. Anthropic's Claude wrote most of the authentication, session, admin, database and report code, the deployment scripts and services, the test suite and verification script, and drafted this README. I chose the problem, ran the deployment on AWS, tested it, and reviewed the code.
+I used AI tools a lot in this project, as the assignment allows. I started with Google Gemini to build the first version and set up the EC2 server. When I had many errors, I moved to Anthropic's Claude. Claude wrote most of the code (login, admin, database, saved reports), the deployment scripts, the tests, and most of this README. Commits made with Claude show "Co-Authored-By: Claude".
+
+My part: I chose the problem from my own experience, ran all the deployment steps on AWS, sent the errors back, and approved the fixes. For example, I upgraded the server to m7i-flex.large when vLLM ran out of memory, and I changed to the 1.5B model after I saw the 0.5B model was making up facts. I also tested the app and ran the deployment checks.
