@@ -8,11 +8,11 @@ A cloud web app where a shift worker signs in, pastes rough end-of-shift notes, 
 
 ## 1. Proposal
 
-**User.** My user is an overnight cashier at a gas station or convenience store who has to hand the store over to the morning shift.
+**User.** A cashier who works the night shift at a gas station or a small store.
 
-**What they are trying to do.** At the end of the shift, they need to tell the next person what got done, what went wrong, and what still needs attention, like a short cash drawer, a broken pump, or a delivery coming in.
+**What they are trying to do.** At the end of the shift, they must tell the next worker what was done, what problems happened, and what still needs to be done.
 
-**What makes it difficult today.** By 6 AM the cashier is tired, so the handoff usually ends up as a few messy lines in a notebook or a quick verbal update. Important things get missed, and there's no easy way to look back at what happened on an earlier shift. A store also doesn't have its own server or IT person to run an AI model, which is why this project runs the model in the cloud instead.
+**What makes it difficult today.** I faced this problem myself a few years ago, which is why I chose it instead of the suggested ideas. In the morning you are tired, so the handoff is just a few quick notes or a fast talk. Important things get forgotten, like a cash shortage or a broken machine, and there is no record to check later. A small store also has no server or IT person to run an AI model, so the model runs in the cloud.
 
 **Example walkthrough.**
 1. The cashier signs in on the store's shared PC or their phone at `http://<APP_PUBLIC_IP>:8000`.
